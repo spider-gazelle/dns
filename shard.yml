@@ -1,5 +1,10 @@
 name: dns
-version: 1.9.0
+version: 1.9.1
+
+dependencies:
+  openssl_ext:
+    github: spider-gazelle/openssl_ext
+    version: ~> 2.9
 
 development_dependencies:
   ameba:

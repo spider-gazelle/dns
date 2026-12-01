@@ -1,4 +1,5 @@
 require "json"
+require "openssl_ext"
 require "./spec_helper"
 require "./support/dns_stub"
 
