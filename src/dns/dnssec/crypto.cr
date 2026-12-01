@@ -1,15 +1,5 @@
 require "digest/sha256"
-require "openssl/digest"
-require "openssl/lib_crypto"
-
-lib LibCrypto
-  type DNSSECKey = Void*
-  fun dnssec_decode_key = d2i_PUBKEY(key : DNSSECKey*, input : UInt8**, length : Long) : DNSSECKey
-  fun dnssec_free_key = EVP_PKEY_free(key : DNSSECKey)
-  fun dnssec_verify_init = EVP_DigestVerifyInit(context : EVP_MD_CTX, key_context : Void**, digest : EVP_MD, engine : Void*, key : DNSSECKey) : Int
-  fun dnssec_verify = EVP_DigestVerify(context : EVP_MD_CTX, sig : UInt8*, sig_size : SizeT, data : UInt8*, data_size : SizeT) : Int
-  fun dnssec_clear_errors = ERR_clear_error
-end
+require "openssl_ext"
 
 module DNS::DNSSEC
   # :nodoc:
@@ -86,18 +76,7 @@ module DNS::DNSSEC
       signature = signature_for_openssl(key.algorithm, signature)
       return false unless signature
 
-      input = der.to_unsafe
-      LibCrypto.dnssec_clear_errors
-      pkey = LibCrypto.dnssec_decode_key(nil, pointerof(input), LibCrypto::Long.new(der.size))
-      return false if pkey.null?
-      context = LibCrypto.evp_md_ctx_new
-      return false if context.null?
-      LibCrypto.dnssec_verify_init(context, nil, digest(key.algorithm), nil, pkey) == 1 &&
-        LibCrypto.dnssec_verify(context, signature, LibCrypto::SizeT.new(signature.size), data, LibCrypto::SizeT.new(data.size)) == 1
-    ensure
-      LibCrypto.evp_md_ctx_free(context) if context && !context.null?
-      LibCrypto.dnssec_free_key(pkey) if pkey && !pkey.null?
-      LibCrypto.dnssec_clear_errors if pkey
+      OpenSSL::PKey.verify_der(der, signature, data, signature_digest(key.algorithm))
     end
 
     private def signature_for_openssl(algorithm : UInt8, signature : Bytes) : Bytes?
@@ -107,12 +86,12 @@ module DNS::DNSSEC
       sequence(integer(signature[0, length]) + integer(signature[length, length]))
     end
 
-    private def digest(algorithm : UInt8) : LibCrypto::EVP_MD
+    private def signature_digest(algorithm : UInt8) : String?
+      # EdDSA has no external digest.
       case algorithm
-      when 8, 13 then LibCrypto.evp_sha256
-      when 14    then LibCrypto.evp_sha384
-      when 10    then LibCrypto.evp_sha512
-      else            Pointer(Void).null.as(LibCrypto::EVP_MD) # EdDSA has no external digest.
+      when 8, 13 then "SHA256"
+      when 14    then "SHA384"
+      when 10    then "SHA512"
       end
     end
 
