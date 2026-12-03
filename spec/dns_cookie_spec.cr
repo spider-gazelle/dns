@@ -103,6 +103,30 @@ describe "UDP DNS Cookies" do
     stub.try(&.close)
   end
 
+  it "accepts a reply that only echoes the client cookie and stops sending cookies" do
+    # CoreDNS (and other servers without cookie support) copy the request's OPT
+    # record into the reply, echoing the 8 byte client cookie with no server cookie.
+    stub = DNSStub.new
+    sizes = [] of Int32
+    stub.serve_udp do |query, _, _|
+      option = cookie_option(query)
+      sizes << (option.try(&.data.size) || 0)
+      additionals = option ? [cookie_opt(option)] : [] of DNS::Packet::ResourceRecord
+      dns_response(query, answers: [a_answer(query.questions.first.name)], additionals: additionals)
+    end
+    DNS.default_resolver = udp_resolver(stub)
+
+    elapsed = Time.measure do
+      {"initial.test.", "echoed.test."}.each do |name|
+        DNS.query(name, [DNS::RecordType::A]).map(&.ip_address.address).should eq ["93.184.216.34"]
+      end
+    end
+    elapsed.should be < 500.milliseconds
+    sizes.should eq [8, 0]
+  ensure
+    stub.try(&.close)
+  end
+
   it "can disable cookie negotiation while preserving EDNS options on TCP fallback" do
     stub = DNSStub.new
     padding = DNS::Packet::EDNS::Option.new(12_u16, Bytes[0, 0])
