@@ -171,12 +171,54 @@ module DNS
     end
 
     requested_types = queries_to_send.values.to_set
-    search_candidates(candidates, requested_types) do |candidate|
-      candidate_resolver = candidate == original_name ? resolver : select_resolver(candidate, fallback: resolver)
-      answers = [] of Packet::ResourceRecord
-      query_candidate(candidate, queries_to_send, candidate_resolver, cache_local) { |answer| answers << answer }
-      answers
-    end.each { |answer| yield answer }
+
+    # Pass 1: every search candidate goes to the resolver chosen for the name as
+    # written. Search suffixes must not reroute a lookup while that resolver can
+    # still answer it: Kubernetes search domains end in `cluster.local`, which
+    # would otherwise send every in-cluster lookup to mDNS.
+    primary_answers = [] of Packet::ResourceRecord
+    primary_error : Exception? = nil
+    begin
+      primary_answers = search_candidates(candidates, requested_types) do |candidate|
+        collect_candidate(candidate, queries_to_send, resolver, cache_local)
+      end
+    rescue ex : Packet::NameError | IO::Error
+      primary_error = ex
+    end
+
+    unless primary_answers.any? { |answer| requested_types.includes?(answer.type) }
+      # Pass 2: candidates whose suffix routes to a different resolver
+      # (e.g. `printer` + search `office.local` -> mDNS) are only tried once the
+      # primary resolver has no answer for any candidate. Failures here are
+      # skipped so the primary outcome is what gets reported.
+      candidates.each do |candidate|
+        candidate_resolver = select_resolver(candidate, fallback: resolver)
+        next if candidate_resolver.same?(resolver)
+
+        answers = collect_candidate(candidate, queries_to_send, candidate_resolver, cache_local)
+        if answers.any? { |answer| requested_types.includes?(answer.type) }
+          answers.each { |answer| yield answer }
+          return
+        end
+      rescue ex : Packet::NameError | IO::Error
+        Log.trace(exception: ex) { "routed search candidate #{candidate} failed" }
+      end
+
+      raise primary_error if primary_error
+    end
+
+    primary_answers.each { |answer| yield answer }
+  end
+
+  private def self.collect_candidate(
+    candidate : String,
+    queries_to_send : Hash(UInt16, UInt16),
+    resolver : Resolver,
+    cache_local : Cache,
+  ) : Array(Packet::ResourceRecord)
+    answers = [] of Packet::ResourceRecord
+    query_candidate(candidate, queries_to_send, resolver, cache_local) { |answer| answers << answer }
+    answers
   end
 
   private def self.query_validated(
