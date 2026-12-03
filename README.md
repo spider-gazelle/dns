@@ -263,7 +263,10 @@ Other things to note:
 * NXDOMAIN is cached by name and NODATA by name and query type, with expiration derived from the authority section's SOA
 * additional records can satisfy later lookups while a cached direct answer takes precedence
 * network results are cached by name and resolver. Entries inserted directly into `DNS.cache` by the application are shared.
-* search candidates use any resolver route that matches their expanded name, including mDNS for `.local`
+* search candidates first use the resolver selected for the supplied name, in search and
+  ndots order. If none supplies a requested record, candidates with a different matching
+  route are retried in the same order. Kubernetes names expanded under `cluster.local`
+  can therefore resolve through unicast before the `.local` mDNS route is tried.
 * `require "dns/ext/addrinfo"` uses this library for socket name lookups. Hostname-based DoH endpoints are bootstrapped with the system resolver.
 
 Set `ipv4_interface` to a local IPv4 address or `ipv6_interface` to an interface

@@ -3,11 +3,16 @@ require "./support/dns_stub"
 
 describe DNS::Resolver::MDNS do
   it "routes an expanded .local candidate to mDNS when unicast has no answer" do
+    queries = [] of {Symbol, String}
     unicast = DNSStub.new
-    unicast.serve_udp { |query, _, _| dns_response(query, response_code: 3_u8) } # NXDOMAIN
+    unicast.serve_udp do |query, _, _|
+      queries << {:unicast, query.questions.first.name}
+      dns_response(query, response_code: 3_u8)
+    end
     multicast = DNSStub.new
     multicast.serve_udp do |query, _, _|
       name = query.questions.first.name
+      queries << {:mdns, name}
       dns_response(query, answers: [a_answer(name)])
     end
     resolver = udp_resolver(unicast)
@@ -19,8 +24,40 @@ describe DNS::Resolver::MDNS do
     DNS.resolvers[pattern] = DNS::Resolver::MDNS.new(["127.0.0.1"], multicast.port.to_u16)
 
     DNS.query("printer", [DNS::RecordType::A]).map(&.name).should eq ["printer.office.local"]
+    queries.should eq [
+      {:unicast, "printer.office.local"},
+      {:unicast, "printer"},
+      {:mdns, "printer.office.local"},
+    ]
+  ensure
+    DNS.resolvers[pattern] = original if pattern && original
+    unicast.try(&.close)
+    multicast.try(&.close)
+  end
+
+  it "propagates errors from the caller when mDNS finds an answer after unicast refuses" do
+    unicast = DNSStub.new
+    unicast.serve_udp { |query, _, _| dns_response(query, response_code: 5_u8) }
+    multicast = DNSStub.new
+    multicast.serve_udp do |query, _, _|
+      dns_response(query, answers: [a_answer(query.questions.first.name)])
+    end
+    resolver = udp_resolver(unicast)
+    resolver.server_config.search = ["office.local"]
+    DNS.default_resolver = resolver
+
+    pattern = DNS.resolvers.keys.find!(&.matches?("printer.office.local"))
+    original = DNS.resolvers[pattern]
+    DNS.resolvers[pattern] = DNS::Resolver::MDNS.new(["127.0.0.1"], multicast.port.to_u16)
+
+    expect_raises(IO::Error, "caller failed to consume the answer") do
+      DNS.query("printer", [DNS::RecordType::A]) do |answer|
+        answer.name.should eq "printer.office.local"
+        raise IO::Error.new("caller failed to consume the answer")
+      end
+    end
+    unicast.request_count.should eq 2
     multicast.request_count.should eq 1
-    unicast.request_count.should eq 2 # printer.office.local, printer
   ensure
     DNS.resolvers[pattern] = original if pattern && original
     unicast.try(&.close)
@@ -52,6 +89,7 @@ describe DNS::Resolver::MDNS do
       DNS.resolvers[pattern] = DNS::Resolver::MDNS.new(["127.0.0.1"], multicast.port.to_u16)
 
       DNS.query("postgres-cluster-rw", [DNS::RecordType::A]).map(&.ip_address.address).should eq ["10.0.0.5"]
+      unicast.request_count.should eq 1
       multicast.request_count.should eq 0
     ensure
       DNS.resolvers[pattern] = original if pattern && original
@@ -60,10 +98,12 @@ describe DNS::Resolver::MDNS do
     end
 
     it "resolves a namespace-qualified name found on a later search suffix" do
+      queries = [] of String
       unicast = DNSStub.new
       unicast.serve_udp do |query, _, _|
         name = query.questions.first.name
-        if name == "redis-headless.placeos.svc.cluster.local"
+        queries << name
+        if name == "redis-headless.reporting.svc.cluster.local"
           dns_response(query, answers: [a_answer(name, {10_u8, 0_u8, 0_u8, 6_u8})])
         else
           dns_response(query, response_code: 3_u8)
@@ -80,7 +120,8 @@ describe DNS::Resolver::MDNS do
       original = DNS.resolvers[pattern]
       DNS.resolvers[pattern] = DNS::Resolver::MDNS.new(["127.0.0.1"], multicast.port.to_u16)
 
-      DNS.query("redis-headless.placeos", [DNS::RecordType::A]).map(&.ip_address.address).should eq ["10.0.0.6"]
+      DNS.query("redis-headless.reporting", [DNS::RecordType::A]).map(&.ip_address.address).should eq ["10.0.0.6"]
+      queries.should eq ["redis-headless.reporting.placeos.svc.cluster.local", "redis-headless.reporting.svc.cluster.local"]
       multicast.request_count.should eq 0
     ensure
       DNS.resolvers[pattern] = original if pattern && original
@@ -89,10 +130,17 @@ describe DNS::Resolver::MDNS do
     end
 
     it "reports the unicast NXDOMAIN when mDNS also has no answer" do
+      queries = [] of {Symbol, String}
       unicast = DNSStub.new
-      unicast.serve_udp { |query, _, _| dns_response(query, response_code: 3_u8) }
+      unicast.serve_udp do |query, _, _|
+        queries << {:unicast, query.questions.first.name}
+        dns_response(query, response_code: 3_u8)
+      end
       multicast = DNSStub.new
-      multicast.serve_udp { |_, _, _| nil }
+      multicast.serve_udp do |query, _, _|
+        queries << {:mdns, query.questions.first.name}
+        nil
+      end
 
       resolver = udp_resolver(unicast)
       resolver.server_config.search = k8s_search
@@ -104,10 +152,18 @@ describe DNS::Resolver::MDNS do
       mdns.server_config = DNS::Servers.new([] of String, timeout: 100.milliseconds, attempts: 1)
       DNS.resolvers[pattern] = mdns
 
-      expect_raises(DNS::Packet::NameError) do
+      expect_raises(DNS::Packet::NameError, "Hostname lookup for missing-service.placeos.svc.cluster.local failed") do
         DNS.query("missing-service", [DNS::RecordType::A])
       end
-      multicast.request_count.should eq 3 # one per cluster.local candidate
+      queries.should eq [
+        {:unicast, "missing-service.placeos.svc.cluster.local"},
+        {:unicast, "missing-service.svc.cluster.local"},
+        {:unicast, "missing-service.cluster.local"},
+        {:unicast, "missing-service"},
+        {:mdns, "missing-service.placeos.svc.cluster.local"},
+        {:mdns, "missing-service.svc.cluster.local"},
+        {:mdns, "missing-service.cluster.local"},
+      ]
     ensure
       DNS.resolvers[pattern] = original if pattern && original
       unicast.try(&.close)
