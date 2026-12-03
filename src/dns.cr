@@ -111,15 +111,21 @@ module DNS
 
   # query the DNS records of a domain and return the answers
   #
-  # Automatically expands domain names using the resolver's search domains and ndots settings.
-  # Tries expanded candidates in order until one answers a requested record type.
+  # Selects the first resolver route matching the supplied name, or the default
+  # resolver if no route matches. Tries search candidates with that resolver
+  # in the order set by its search domains and ndots until one answers a
+  # requested record type. If none answers, retries expanded candidates in
+  # the same order with any different resolver selected by their expanded
+  # name. Kubernetes search names under `cluster.local` can therefore resolve
+  # through unicast before the mDNS route is tried.
+  # If the routed search also finds no answer, reports the first resolver's
+  # result or error.
   # Network results are cached under the candidate name and its resolver.
   # Set `default_resolver` to `Resolver::Validating` to require local DNSSEC
   # validation for every answer, bypassing the hosts file, cache, and routes.
   #
   # NOTE:: A or AAAA answers may include cname and other records that are not directly relevent to the query.
   # It is up to the consumer to filter for the relevant results
-  # ameba:disable Metrics/CyclomaticComplexity
   def self.query(domain : String, query_records : Enumerable(RecordType | UInt16), &) : Nil
     fallback = default_resolver
     if fallback.is_a?(Resolver::Validating)
@@ -170,13 +176,57 @@ module DNS
       return
     end
 
+    query_search(original_name, candidates, queries_to_send, resolver, cache_local).each { |answer| yield answer }
+  end
+
+  private def self.query_search(
+    original_name : String,
+    candidates : Array(String),
+    queries_to_send : Hash(UInt16, UInt16),
+    resolver : Resolver,
+    cache_local : Cache,
+  ) : Array(Packet::ResourceRecord)
     requested_types = queries_to_send.values.to_set
-    search_candidates(candidates, requested_types) do |candidate|
-      candidate_resolver = candidate == original_name ? resolver : select_resolver(candidate, fallback: resolver)
-      answers = [] of Packet::ResourceRecord
-      query_candidate(candidate, queries_to_send, candidate_resolver, cache_local) { |answer| answers << answer }
-      answers
-    end.each { |answer| yield answer }
+    primary_error : (Packet::Error | IO::Error)? = nil
+    primary_answers = begin
+      search_candidates(candidates, requested_types, continue_on_resolver_error: true) do |candidate|
+        collect_candidate(candidate, queries_to_send, resolver, cache_local)
+      end
+    rescue ex : Packet::Error | IO::Error
+      primary_error = ex
+      [] of Packet::ResourceRecord
+    end
+    return primary_answers if primary_answers.any? { |answer| requested_types.includes?(answer.type) }
+
+    candidates.each do |candidate|
+      next if candidate == original_name
+      candidate_resolver = select_resolver(candidate, fallback: resolver)
+      next if candidate_resolver.same?(resolver)
+
+      answers = collect_candidate(candidate, queries_to_send, candidate_resolver, cache_local)
+      return answers if answers.any? { |answer| requested_types.includes?(answer.type) }
+    rescue ex : Packet::Error | IO::Error
+      Log.trace(exception: ex) { "routed search candidate #{candidate} failed" }
+    end
+
+    raise primary_error if primary_error
+    primary_answers
+  end
+
+  private def self.collect_candidate(
+    candidate : String,
+    queries_to_send : Hash(UInt16, UInt16),
+    resolver : Resolver,
+    cache_local : Cache,
+  ) : Array(Packet::ResourceRecord)
+    answers = [] of Packet::ResourceRecord
+    begin
+      query_candidate(candidate, queries_to_send, resolver, cache_local) { |answer| answers << answer }
+    rescue ex : Packet::Error | IO::Error
+      # Another requested type may have failed after an answer arrived.
+      raise ex unless answers.any? { |answer| queries_to_send.has_value?(answer.type) }
+    end
+    answers
   end
 
   private def self.query_validated(
@@ -223,17 +273,28 @@ module DNS
     end
   end
 
-  private def self.search_candidates(candidates : Enumerable(String), requested_types : Set(UInt16), &) : Array(Packet::ResourceRecord)
+  private def self.search_candidates(
+    candidates : Enumerable(String),
+    requested_types : Set(UInt16),
+    *,
+    continue_on_resolver_error : Bool = false,
+    &
+  ) : Array(Packet::ResourceRecord)
     first_empty_answer : Array(Packet::ResourceRecord)? = nil
     first_name_error : Packet::NameError? = nil
+    first_resolver_error : (Packet::Error | IO::Error)? = nil
     candidates.each do |candidate|
       answers = yield candidate
       return answers if answers.any? { |answer| requested_types.includes?(answer.type) }
       first_empty_answer ||= answers
     rescue ex : Packet::NameError
       first_name_error ||= ex
+    rescue ex : Packet::Error | IO::Error
+      raise ex unless continue_on_resolver_error
+      first_resolver_error ||= ex
     end
 
+    raise first_resolver_error if first_resolver_error
     return first_empty_answer if first_empty_answer
     raise first_name_error if first_name_error
     [] of Packet::ResourceRecord
